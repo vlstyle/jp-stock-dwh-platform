@@ -112,14 +112,14 @@ func TestFinancialsAndValuation(t *testing.T) {
 	}
 
 	fins := []jquants.Financial{
-		{"Code": "86970", "DiscNo": "1", "DiscDate": "2024-05-01", "DiscTime": "15:00:00", "CurPerType": "FY",
+		{"Code": "86970", "DiscNo": "1", "DiscDate": "2024-05-01", "DiscTime": "15:00:00", "CurPerType": "FY", "DocType": "FYFinancialStatements_Consolidated_JP",
 			"EPS": "50", "BPS": "500", "EqAR": "0.4", "FEPS": "60", "FDivAnn": "20", "ROE": "0.1", "CFO": "1000", "OdP": "",
 			"CashEq": "450000", "ShOutFY": "1000", "TrShFY": "100"},
 		// 1Qの開示。BPSとFY扱いのEPSは使われず、予想EPSだけが更新される。
 		{"Code": "86970", "DiscNo": "2", "DiscDate": "2024-06-15", "DiscTime": "15:00:00", "CurPerType": "1Q",
 			"EPS": "10", "BPS": "", "FEPS": "70"},
 		// 株価日(2024-07-01)より後の開示は、その株価日の指標に使わない。
-		{"Code": "86970", "DiscNo": "3", "DiscDate": "2024-08-01", "DiscTime": "15:00:00", "CurPerType": "FY",
+		{"Code": "86970", "DiscNo": "3", "DiscDate": "2024-08-01", "DiscTime": "15:00:00", "CurPerType": "FY", "DocType": "FYFinancialStatements_Consolidated_JP",
 			"EPS": "999", "BPS": "999"},
 	}
 	for range 2 {
@@ -302,7 +302,7 @@ func TestNetCashInValuation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := s.UpsertFinancials(ctx, []jquants.Financial{
-			{"Code": code, "DiscNo": "1", "DiscDate": "2026-05-01", "CurPerType": "FY", "ShOutFY": "100", "TrShFY": "0"},
+			{"Code": code, "DiscNo": "1", "DiscDate": "2026-05-01", "CurPerType": "FY", "DocType": "FYFinancialStatements_Consolidated_JP", "ShOutFY": "100", "TrShFY": "0"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -367,6 +367,73 @@ func TestNetCashInValuation(t *testing.T) {
 	r = get("86990")
 	eq("ifrs cash", r.cash, 400)
 	eq("ifrs net_cash", r.netCash, 400)
+}
+
+// 通期の予想修正（実績の値を持たない）が、実績の決算より後にあっても、実績の決算を使う。訂正の決算は、最新を使う。
+func TestForecastRevisionDoesNotHideActuals(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	if err := Migrate(ctx, url); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+	if _, err := s.conn.Exec(ctx, `TRUNCATE prices, listed_info, financials, edinet_documents CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+
+	f := func(v float64) *float64 { return &v }
+	if err := s.UpsertPrices(ctx, []jquants.DailyBar{
+		{Date: "2024-03-29", Code: "34230", C: f(10), AdjFactor: f(1)},
+		{Date: "2025-03-31", Code: "34230", C: f(20), AdjFactor: f(1)},
+		{Date: "2025-06-02", Code: "34230", C: f(20), AdjFactor: f(1)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fin := func(no, date, fyEnd, docType, np string) jquants.Financial {
+		r := jquants.Financial{"Code": "34230", "DiscNo": no, "DiscDate": date, "DiscTime": "15:00:00",
+			"CurPerType": "FY", "CurFYEn": fyEnd, "DocType": docType}
+		if np != "" {
+			r["NP"], r["CFO"], r["ROE"], r["Eq"], r["ShOutFY"] = np, np, "0."+np, "1000", "100"
+		}
+		return r
+	}
+	const actual = "FYFinancialStatements_Consolidated_JP"
+	if err := s.UpsertFinancials(ctx, []jquants.Financial{
+		// 2024年3月期: 決算短信と同じ日時の予想修正。disc_noは、予想修正の方が大きい。
+		fin("1", "2024-05-10", "2024-03-31", actual, "10"),
+		fin("2", "2024-05-10", "2024-03-31", "EarnForecastRevision", ""),
+		// 2025年3月期: 決算短信、その訂正、さらに後の予想修正。
+		fin("3", "2025-05-09", "2025-03-31", actual, "20"),
+		fin("4", "2025-05-20", "2025-03-31", actual, "30"),
+		fin("5", "2025-05-30", "2025-03-31", "DividendForecastRevision", ""),
+		// 2026年3月期: 実績がまだ無く、予想修正だけ。
+		fin("6", "2025-05-31", "2026-03-31", "REITEarnForecastRevision", ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(query string, want string) {
+		t.Helper()
+		var got string
+		if err := s.conn.QueryRow(ctx, query).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s\n got %q, want %q", query, got, want)
+		}
+	}
+	check(`SELECT string_agg(concat_ws(' ', fy_end, disc_date, np, np_yoy::float8), ', ' ORDER BY fy_end) FROM annual_results`,
+		"2024-03-31 2024-05-10 10, 2025-03-31 2025-05-20 30 2")
+	check(`SELECT string_agg(concat_ws(' ', fy_end, market_cap::float8, round(per, 2)), ', ' ORDER BY fy_end) FROM valuation_history`,
+		"2024-03-31 1000 100.00, 2025-03-31 2000 66.67")
+	check(`SELECT concat_ws(' ', fy_disc_date, roe::float8, cfo) FROM valuation`, "2025-05-20 0.3 30")
 }
 
 // split_factorは、調整のある行だけの部分インデックスを使い、調整の無い行を無視しても、結果が変わらない。
@@ -549,7 +616,7 @@ func TestFinancialStatementsAndValuationHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.UpsertFinancials(ctx, []jquants.Financial{{"Code": "11110", "DiscNo": "1", "DiscDate": "2026-05-10", "DiscTime": "15:00:00",
-		"CurPerType": "FY", "CurFYEn": "2026-03-31", "Sales": "10000", "NP": "700", "Eq": "3750", "ShOutFY": "1100", "TrShFY": "100"}}); err != nil {
+		"CurPerType": "FY", "DocType": "FYFinancialStatements_Consolidated_JP", "CurFYEn": "2026-03-31", "Sales": "10000", "NP": "700", "Eq": "3750", "ShOutFY": "1100", "TrShFY": "100"}}); err != nil {
 		t.Fatal(err)
 	}
 	var price, mcap, per, pbr, psr, pcfr, ev, evEbitda float64

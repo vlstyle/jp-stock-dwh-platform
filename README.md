@@ -51,6 +51,7 @@ go run ./cmd/collector edinet --days 7                              # EDINETの�
 
 - 対象は、全体の最新株価日から7日以内に株価がある銘柄（上場廃止などで古い株価しかない銘柄は含めない）
 - 財務は、株価日以前に開示された最新のものを使う（`bps`・`f_eps`などは項目ごとに最新の値がある開示を選ぶ）
+- `roe`・`cfo`・`fy_disc_date`は、直近の通期の決算短信から取る（予想修正は使わない）
 - `per`は直近の通期(`FY`)の実績EPS、`f_per`は最新の開示の通期予想EPSで計算する
 - EPS・BPS・配当は、開示後の株式分割・併合を`split_factor()`（株価の調整係数の累積）で現在の株数に換算する
 - 値が0以下のEPS・BPSの銘柄は、`per`・`pbr`をNULLにする
@@ -74,7 +75,7 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/stock_test go test ./...
 - 変動費は、売上原価の人件費・外注費・賃借料などの固定的な費用を含むため、過大になる。固定費・損益分岐点は、過小になる方向の近似
 - 既存の書類は、取り込む科目を増やす前に保存したもので、科目が無い。`collector edinet --refetch --codes <コード> --from … --to …`で、提出日を指定して取得し直す
 
-`annual_results`: 銘柄・決算期ごとの通期(`FY`)の決算の推移。売上・営業利益・純利益・EPS（株式分割を調整）・総資産・CFなどと、`op_margin`・`np_margin`・`roa`・`fcf`、前年比（`sales_yoy`・`op_yoy`・`np_yoy`・`eps_yoy`）、3年の売上CAGR（`sales_cagr_3y`）を持つ。前年比は、直前の決算期が約1年前で、分母が正の場合だけ計算する。
+`annual_results`: 銘柄・決算期ごとの通期(`FY`)の決算の推移。値は決算短信（`doc_type`が`FinancialStatements`の開示。訂正があれば最新）から取り、業績・配当の予想修正は使わない。決算短信がまだ無い決算期は含まれない。売上・営業利益・純利益・EPS（株式分割を調整）・総資産・CFなどと、`op_margin`・`np_margin`・`roa`・`fcf`、前年比（`sales_yoy`・`op_yoy`・`np_yoy`・`eps_yoy`）、3年の売上CAGR（`sales_cagr_3y`）を持つ。前年比は、直前の決算期が約1年前で、分母が正の場合だけ計算する。
 
 `sector_stats`: 東証33業種（と全体＝`'全体'`）ごとの、指標（`per`・`pbr`・`roe`・`op_margin`・`roa`・`sales_yoy`など）の分布の、**最新のスナップショット**。1行が「業種×指標」で、`n`（件数）・`p25`・`median`・`p75`・`snapshot_date`を持つ。対象は、`valuation`に含まれる銘柄で、値がNULLの銘柄は`n`に含まれない。
 - スナップショットは、`collector snapshot`が、`sector_stats_live`（現在の`valuation`から計算するビュー。十数秒かかる）の結果を、最新の株価日の日付で`sector_stats_daily`に保存する。同じ日付での再実行は、置き換える。業種ごとの推移は、`sector_stats_daily`に貯まる（過去分は、さかのぼって作れない）
@@ -88,4 +89,4 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/stock_test go test ./...
 `financial_statements`: 有価証券報告書（日本基準）の、貸借対照表・損益計算書・キャッシュフロー計算書の主要科目を、銘柄・決算期ごとに1行にしたもの（円）。分析レポートの要約財務諸表と、経年の推移に使う。現金、売掛金、棚卸資産、流動資産、有形・無形固定資産、資産合計、買掛金、短期・長期借入金、流動・固定負債、負債合計、純資産、売上、原価率・販管費率、営業・経常利益、純利益、営業・投資・財務CF、設備投資、減価償却費、配当の支払、自己株式の取得と、`fcf`（営業CF−設備投資）、`current_ratio`、`equity_ratio`、`roic`（営業利益×0.7÷(純資産＋有利子負債)）、`accrual_ratio`（(純利益−営業CF)÷総資産）、`ebitda`、`net_cash`、`payout_ratio`・`total_return_ratio`（配当・自社株買い÷純利益）。科目の名前の違い（受取手形及び売掛金と契約資産、棚卸資産の内訳など）は、ビュー側で吸収する。開示のない科目は、NULL。IFRSの会社は、含まれない。
 - `edinet_facts`に、科目が入るのは、取り込み項目の拡張（`collector edinet`）後に、取得し直した書類だけ。それ以前の書類は、貸借対照表の詳細などが、NULLになる
 
-`valuation_history`: 各決算期末の株価（決算期末以前の最後の取引日の終値）と、その決算期の決算から計算した、株価指標（`per`・`pbr`・`psr`・`pcfr`・`ev_ebitda`・時価総額）の推移。時価総額は、当時の株価×当時の発行済株式数（自己株式を除く）なので、株式分割の調整が、いらない。株価は、J-Quantsの保持期間（約5年）の範囲。
+`valuation_history`: 各決算期末の株価（決算期末以前の最後の取引日の終値）と、その決算期の決算から計算した、株価指標（`per`・`pbr`・`psr`・`pcfr`・`ev_ebitda`・時価総額）の推移。決算の値の選び方は、`annual_results`と同じ。時価総額は、当時の株価×当時の発行済株式数（自己株式を除く）なので、株式分割の調整が、いらない。株価は、J-Quantsの保持期間（約5年）の範囲。

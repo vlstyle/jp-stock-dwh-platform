@@ -40,7 +40,7 @@ go run ./cmd/collector edinet --days 7                              # EDINETの�
 | テーブル | 内容 | 主キー |
 |---|---|---|
 | `listed_info` | 上場銘柄一覧（`/equities/master`） | `(code, date)` |
-| `prices` | 株価四本値（`/equities/bars/daily`） | `(code, date)` |
+| `prices` | 株価四本値（`/equities/bars/daily`）。分割・併合があった銘柄は、過去の行の調整後の値（`adj_*`）を計算し直す | `(code, date)` |
 | `edinet_documents` | EDINETの有価証券報告書のメタデータ（銘柄コード、決算期末、会計基準、連結/個別） | `doc_id` |
 | `edinet_facts` | 上記の書類の、当期末の現金・有価証券・有利子負債と、当期の損益計算書・CF・貸借対照表の主要科目（日本基準のみ。経常利益・当期利益・営業CF・投資CF・設備投資・配当支払・自己株式の取得、流動資産・売掛金・棚卸資産・有形固定資産・買掛金・負債・純資産など）に関する項目（円） | `(doc_id, element_id)` |
 | `financials` | 財務情報（`/fins/summary`）。主要な項目は列に、全項目は`raw`(jsonb)に保存。訂正開示も別レコード | `(code, disc_no)` |
@@ -54,6 +54,7 @@ go run ./cmd/collector edinet --days 7                              # EDINETの�
 - `roe`・`cfo`・`fy_disc_date`は、直近の通期の決算短信から取る（予想修正は使わない）
 - `per`は直近の通期(`FY`)の実績EPS、`f_per`は最新の開示の通期予想EPSで計算する
 - EPS・BPS・配当は、開示後の株式分割・併合を`split_factor()`（株価の調整係数の累積）で現在の株数に換算する
+- 分割の前後の開示は、株数・EPS・BPSがどちらの基準かが、開示日だけでは決まらない。`split_basis_factor()`が、開示の株数（EPS・BPSは純利益÷EPS）を分割より前の開示の株数と比べて判定する（`annual_results`・`valuation_history`も同じ）。1.5倍未満の比率や、比べる開示が無い場合は、判定しない。配当は対象外
 - 値が0以下のEPS・BPSの銘柄は、`per`・`pbr`をNULLにする
 - 連結決算の項目を使う（非連結のみ提出の企業は、J-Quantsが個別の値を入れる）
 
@@ -89,4 +90,4 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/stock_test go test ./...
 `financial_statements`: 有価証券報告書（日本基準）の、貸借対照表・損益計算書・キャッシュフロー計算書の主要科目を、銘柄・決算期ごとに1行にしたもの（円）。分析レポートの要約財務諸表と、経年の推移に使う。現金、売掛金、棚卸資産、流動資産、有形・無形固定資産、資産合計、買掛金、短期・長期借入金、流動・固定負債、負債合計、純資産、売上、原価率・販管費率、営業・経常利益、純利益、営業・投資・財務CF、設備投資、減価償却費、配当の支払、自己株式の取得と、`fcf`（営業CF−設備投資）、`current_ratio`、`equity_ratio`、`roic`（営業利益×0.7÷(純資産＋有利子負債)）、`accrual_ratio`（(純利益−営業CF)÷総資産）、`ebitda`、`net_cash`、`payout_ratio`・`total_return_ratio`（配当・自社株買い÷純利益）。科目の名前の違い（受取手形及び売掛金と契約資産、棚卸資産の内訳など）は、ビュー側で吸収する。開示のない科目は、NULL。IFRSの会社は、含まれない。
 - `edinet_facts`に、科目が入るのは、取り込み項目の拡張（`collector edinet`）後に、取得し直した書類だけ。それ以前の書類は、貸借対照表の詳細などが、NULLになる
 
-`valuation_history`: 各決算期末の株価（決算期末以前の最後の取引日の終値）と、その決算期の決算から計算した、株価指標（`per`・`pbr`・`psr`・`pcfr`・`ev_ebitda`・時価総額）の推移。決算の値の選び方は、`annual_results`と同じ。時価総額は、当時の株価×当時の発行済株式数（自己株式を除く）なので、株式分割の調整が、いらない。株価は、J-Quantsの保持期間（約5年）の範囲。
+`valuation_history`: 各決算期末の株価（決算期末以前の最後の取引日の終値）と、その決算期の決算から計算した、株価指標（`per`・`pbr`・`psr`・`pcfr`・`ev_ebitda`・時価総額）の推移。決算の値の選び方は、`annual_results`と同じ。時価総額は、当時の株価×株価日の時点にそろえた発行済株式数（自己株式を除く）。株価は、J-Quantsの保持期間（約5年）の範囲。

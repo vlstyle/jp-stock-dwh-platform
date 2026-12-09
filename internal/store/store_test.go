@@ -636,3 +636,84 @@ func TestFinancialStatementsAndValuationHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitRecomputesAdjustedPricesAndShareBasis(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	if err := Migrate(ctx, url); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+	if _, err := s.conn.Exec(ctx, `TRUNCATE prices, listed_info, financials, edinet_documents CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+
+	f := func(v float64) *float64 { return &v }
+	bar := func(date string, c, factor float64) jquants.DailyBar {
+		return jquants.DailyBar{Date: date, Code: "11110", C: f(c), Vo: f(100), AdjFactor: f(factor), AdjC: f(c), AdjVo: f(100)}
+	}
+	for _, rows := range [][]jquants.DailyBar{
+		{bar("2026-03-31", 2000, 1)},
+		{bar("2026-09-28", 3001, 1)},
+		{bar("2026-09-29", 1500, 0.5)},
+	} {
+		if err := s.UpsertPrices(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var adjClose, adjVolume float64
+	if err := s.conn.QueryRow(ctx, `SELECT adj_close::float8, adj_volume::float8 FROM prices WHERE date = '2026-09-28'`).Scan(&adjClose, &adjVolume); err != nil {
+		t.Fatal(err)
+	}
+	if adjClose != 1500.5 || adjVolume != 200 {
+		t.Errorf("adj_close=%v adj_volume=%v, want 1500.5, 200", adjClose, adjVolume)
+	}
+
+	fin := func(no, date, per, perEnd, fyEnd, sh, np, eps, bps string) jquants.Financial {
+		return jquants.Financial{"Code": "11110", "DiscNo": no, "DiscDate": date, "DiscTime": "15:00:00", "CurPerType": per,
+			"DocType": per + "FinancialStatements_Consolidated_JP", "CurPerEn": perEnd, "CurFYEn": fyEnd,
+			"ShOutFY": sh, "NP": np, "EPS": eps, "BPS": bps, "Sales": "1000000", "Eq": "1000000"}
+	}
+	check := func(name string, wantMcap, wantBPS, wantEPS float64) {
+		t.Helper()
+		var mcap, bps, eps float64
+		if err := s.conn.QueryRow(ctx, `SELECT market_cap::float8, bps::float8, eps::float8 FROM valuation WHERE code = '11110'`).Scan(&mcap, &bps, &eps); err != nil {
+			t.Fatal(err)
+		}
+		if mcap != wantMcap || bps != wantBPS || eps != wantEPS {
+			t.Errorf("%s: market_cap=%v bps=%v eps=%v, want %v, %v, %v", name, mcap, bps, eps, wantMcap, wantBPS, wantEPS)
+		}
+	}
+	upsert := func(rows ...jquants.Financial) {
+		t.Helper()
+		if err := s.UpsertFinancials(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	upsert(fin("1", "2026-05-10", "FY", "2026-03-31", "2026-03-31", "1000", "100000", "100", "800"))
+	check("分割前の開示", 1500*2000, 400, 50)
+
+	// 分割後の開示で、EPS・BPSは分割後、株数は分割前の基準
+	upsert(fin("2", "2026-09-29", "FY", "2026-03-31", "2026-03-31", "1000", "100000", "50", "400"))
+	check("株数だけ分割前", 1500*2000, 400, 50)
+
+	// 分割後の訂正の開示で、すべて分割前の基準
+	upsert(fin("3", "2026-09-29", "FY", "2026-03-31", "2026-03-31", "1000", "100000", "100", "800"))
+	check("訂正が分割前", 1500*2000, 400, 50)
+
+	var shares, mcap float64
+	if err := s.conn.QueryRow(ctx, `SELECT shares::float8, market_cap::float8 FROM valuation_history WHERE code = '11110'`).Scan(&shares, &mcap); err != nil {
+		t.Fatal(err)
+	}
+	if shares != 1000 || mcap != 2000*1000 {
+		t.Errorf("history: shares=%v market_cap=%v, want 1000, 2000000", shares, mcap)
+	}
+}

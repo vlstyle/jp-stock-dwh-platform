@@ -98,7 +98,21 @@ ON CONFLICT (code, date) DO UPDATE SET
     upper_limit = EXCLUDED.upper_limit, lower_limit = EXCLUDED.lower_limit,
     updated_at = now()`
 
+// UpsertPrices は株価を保存し、分割・併合があった銘柄は、過去の行の調整後の値を計算し直す。
 func (s *Store) UpsertPrices(ctx context.Context, rows []jquants.DailyBar) error {
+	var adjusted []string
+	for _, r := range rows {
+		if r.AdjFactor != nil && *r.AdjFactor != 1 {
+			adjusted = append(adjusted, r.Code)
+		}
+	}
+	recompute := func(tx pgx.Tx) error {
+		if len(adjusted) == 0 {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `SELECT recompute_adjusted_prices($1)`, adjusted)
+		return err
+	}
 	return s.sendBatches(ctx, len(rows), func(b *pgx.Batch, i int) error {
 		r := rows[i]
 		d, err := time.Parse(dateLayout, r.Date)
@@ -108,10 +122,10 @@ func (s *Store) UpsertPrices(ctx context.Context, rows []jquants.DailyBar) error
 		b.Queue(upsertPrice, r.Code, d, r.O, r.H, r.L, r.C, r.Vo, r.Va, r.AdjFactor,
 			r.AdjO, r.AdjH, r.AdjL, r.AdjC, r.AdjVo, r.UL == "1", r.LL == "1")
 		return nil
-	})
+	}, recompute)
 }
 
-func (s *Store) sendBatches(ctx context.Context, n int, queue func(b *pgx.Batch, i int) error) error {
+func (s *Store) sendBatches(ctx context.Context, n int, queue func(b *pgx.Batch, i int) error, after ...func(pgx.Tx) error) error {
 	tx, err := s.conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -127,6 +141,11 @@ func (s *Store) sendBatches(ctx context.Context, n int, queue func(b *pgx.Batch,
 			}
 		}
 		if err := tx.SendBatch(ctx, b).Close(); err != nil {
+			return err
+		}
+	}
+	for _, f := range after {
+		if err := f(tx); err != nil {
 			return err
 		}
 	}

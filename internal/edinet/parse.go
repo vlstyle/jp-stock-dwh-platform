@@ -23,6 +23,15 @@ type Report struct {
 	AccountingStd string            // "Japan GAAP", "IFRS" など
 	Scope         string            // 連結があれば連結、無ければ個別
 	Facts         map[string]string // 要素ID -> 金額（円）
+	History       []HistoryFact     // 「主要な経営指標等の推移」の5期分
+}
+
+// HistoryFact は、有価証券報告書の「主要な経営指標等の推移」の1つの値。
+// Context は、当期（CurrentYearDuration）と、前期以前（Prior1YearDuration〜Prior4YearDuration。時点はInstant）。連結・個別の別は、Report.Scopeに合わせて除く。
+type HistoryFact struct {
+	Element string
+	Context string
+	Value   string
 }
 
 // 現金・有価証券・有利子負債に関係する要素を、日本基準(jppfs_cor)とIFRS(jpigp_cor)から取り出す。
@@ -57,6 +66,16 @@ var instantStatementRE = regexp.MustCompile(`^jppfs_cor:(` + strings.Join([]stri
 	"ElectronicallyRecordedObligationsOperatingCL", "NoncurrentLiabilities", "Liabilities",
 	"ShareholdersEquity", "NetAssets", "LiabilitiesAndNetAssets",
 }, "|") + `)$`)
+
+// 当期の損益計算書・キャッシュフロー計算書の要素（IFRS）。名前は、IFRSのタクソノミ（jpigp_cor）の語頭で、やや広めに保存する。
+// 売上・売上総利益・営業利益・減価償却費などの選別は、分析側で行う。
+var ifrsDurationElementRE = regexp.MustCompile(`^jpigp_cor:(Revenue|Sales|OperatingRevenue|CostOfSales|GrossProfit|SellingGeneralAndAdministrative|OperatingProfit|ProfitLoss|IncomeTax|DepreciationAndAmortization|NetCashProvidedByUsedIn)\w*IFRS$`)
+
+// 「主要な経営指標等の推移」の要素。日本基準・IFRS・米国基準とも、jpcrp_corの〜SummaryOfBusinessResultsの名前で入る。
+var (
+	historyElementRE = regexp.MustCompile(`^jpcrp_cor:\w+SummaryOfBusinessResults$`)
+	historyContextRE = regexp.MustCompile(`^((?:CurrentYear|Prior[1-4]Year)(?:Duration|Instant))(_NonConsolidatedMember)?$`)
+)
 
 const (
 	ctxConsolidated            = "CurrentYearInstant"
@@ -105,6 +124,7 @@ func ParseReport(zipData []byte) (Report, error) {
 	var rep Report
 	consolidated := map[string]string{}
 	nonConsolidated := map[string]string{}
+	var historyConsolidated, historyNonConsolidated []HistoryFact
 	for {
 		rec, err := r.Read()
 		if err == io.EOF {
@@ -124,6 +144,17 @@ func ParseReport(zipData []byte) (Report, error) {
 		if !integerRE.MatchString(value) {
 			continue
 		}
+		if historyElementRE.MatchString(elem) {
+			if m := historyContextRE.FindStringSubmatch(context); m != nil {
+				fact := HistoryFact{Element: elem, Context: m[1], Value: value}
+				if m[2] == "" {
+					historyConsolidated = append(historyConsolidated, fact)
+				} else {
+					historyNonConsolidated = append(historyNonConsolidated, fact)
+				}
+			}
+			continue
+		}
 		switch context {
 		case ctxConsolidated:
 			if elementRE.MatchString(elem) || instantStatementRE.MatchString(elem) {
@@ -134,20 +165,20 @@ func ParseReport(zipData []byte) (Report, error) {
 				nonConsolidated[elem] = value
 			}
 		case ctxDurationConsolidated:
-			if durationElementRE.MatchString(elem) {
+			if durationElementRE.MatchString(elem) || ifrsDurationElementRE.MatchString(elem) {
 				consolidated[elem] = value
 			}
 		case ctxDurationNonConsolidated:
-			if durationElementRE.MatchString(elem) {
+			if durationElementRE.MatchString(elem) || ifrsDurationElementRE.MatchString(elem) {
 				nonConsolidated[elem] = value
 			}
 		}
 	}
 
-	if len(consolidated) > 0 {
-		rep.Scope, rep.Facts = ScopeConsolidated, consolidated
+	if len(consolidated) > 0 || len(historyConsolidated) > 0 {
+		rep.Scope, rep.Facts, rep.History = ScopeConsolidated, consolidated, historyConsolidated
 	} else {
-		rep.Scope, rep.Facts = ScopeNonConsolidated, nonConsolidated
+		rep.Scope, rep.Facts, rep.History = ScopeNonConsolidated, nonConsolidated, historyNonConsolidated
 	}
 	return rep, nil
 }

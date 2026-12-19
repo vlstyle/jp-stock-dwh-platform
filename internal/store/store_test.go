@@ -270,6 +270,68 @@ func TestEdinetDocumentUpsert(t *testing.T) {
 	}
 }
 
+func TestEdinetHistoryAndBusinessResults(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	if err := Migrate(ctx, url); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+	if _, err := s.conn.Exec(ctx, `TRUNCATE edinet_documents CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+
+	save := func(id, period string, day time.Time, history ...edinet.HistoryFact) {
+		doc := edinet.Document{DocID: id, SecCode: "40050", FilerName: "X", DocTypeCode: "120", PeriodEnd: period}
+		rep := edinet.Report{AccountingStd: "IFRS", Scope: edinet.ScopeConsolidated, Facts: map[string]string{"jppfs_cor:CashAndDeposits": "1"}, History: history}
+		for range 2 {
+			if err := s.UpsertEdinetDocument(ctx, doc, day, rep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const sales = "jpcrp_cor:RevenueIFRSSummaryOfBusinessResults"
+	save("S1", "2025-03-31", time.Date(2025, 6, 26, 0, 0, 0, 0, time.UTC),
+		edinet.HistoryFact{Element: sales, Context: "CurrentYearDuration", Value: "500"},
+		edinet.HistoryFact{Element: sales, Context: "Prior1YearDuration", Value: "400"},
+		edinet.HistoryFact{Element: sales, Context: "Prior4YearDuration", Value: "100"})
+	// 翌年の書類は、同じ決算期（2025年3月期）の値を、前期として持つ。新しい提出の値が使われる。
+	save("S2", "2026-03-31", time.Date(2026, 6, 25, 0, 0, 0, 0, time.UTC),
+		edinet.HistoryFact{Element: sales, Context: "CurrentYearDuration", Value: "600"},
+		edinet.HistoryFact{Element: sales, Context: "Prior1YearDuration", Value: "450"})
+
+	rows, err := s.conn.Query(ctx, `SELECT fy_end::text, value::float8 FROM business_results WHERE code = '40050' AND element_id = $1 ORDER BY fy_end`, sales)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]float64{}
+	for rows.Next() {
+		var fy string
+		var v float64
+		if err := rows.Scan(&fy, &v); err != nil {
+			t.Fatal(err)
+		}
+		got[fy] = v
+	}
+	want := map[string]float64{"2021-03-31": 100, "2024-03-31": 400, "2025-03-31": 450, "2026-03-31": 600}
+	if len(got) != len(want) {
+		t.Fatalf("business_results = %v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %v, want %v", k, got[k], v)
+		}
+	}
+}
+
 func TestNetCashInValuation(t *testing.T) {
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {

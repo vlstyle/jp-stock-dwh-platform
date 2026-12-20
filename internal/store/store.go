@@ -298,6 +298,17 @@ func (s *Store) UpsertEdinetDocument(ctx context.Context, d edinet.Document, sub
 	if err := tx.SendBatch(ctx, b).Close(); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `DELETE FROM edinet_history WHERE doc_id = $1`, d.DocID); err != nil {
+		return err
+	}
+	hb := &pgx.Batch{}
+	for _, h := range r.History {
+		hb.Queue(`INSERT INTO edinet_history (doc_id, element_id, context, value) VALUES ($1, $2, $3, $4::numeric)
+			ON CONFLICT (doc_id, element_id, context) DO NOTHING`, d.DocID, h.Element, h.Context, h.Value)
+	}
+	if err := tx.SendBatch(ctx, hb).Close(); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 

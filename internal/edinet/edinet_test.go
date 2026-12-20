@@ -229,3 +229,85 @@ func TestReportParsesZip(t *testing.T) {
 		t.Errorf("rep = %+v, err = %v", rep, err)
 	}
 }
+
+func TestParseReportTakesIFRSStatementItems(t *testing.T) {
+	csv := header +
+		row("jpdei_cor:AccountingStandardsDEI", "FilingDateInstant", "IFRS") +
+		row("jpigp_cor:RevenueIFRS", "CurrentYearDuration", "5000") +
+		row("jpigp_cor:RevenueIFRS", "Prior1YearDuration", "4000") +
+		row("jpigp_cor:OperatingProfitLossIFRS", "CurrentYearDuration", "300") +
+		row("jpigp_cor:GrossProfitIFRS", "CurrentYearDuration", "1500") +
+		row("jpigp_cor:DepreciationAndAmortizationOpeCFIFRS", "CurrentYearDuration", "200") +
+		row("jpigp_cor:RevenueIFRS", "CurrentYearDuration_SomeSegmentMember", "1") +
+		row("jpigp_cor:CashAndCashEquivalentsIFRS", "CurrentYearInstant", "1000") +
+		row("jpigp_cor:NameOfSomethingIFRS", "CurrentYearDuration", "9")
+	rep, err := ParseReport(makeZip(t, csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"jpigp_cor:RevenueIFRS":                          "5000",
+		"jpigp_cor:OperatingProfitLossIFRS":              "300",
+		"jpigp_cor:GrossProfitIFRS":                      "1500",
+		"jpigp_cor:DepreciationAndAmortizationOpeCFIFRS": "200",
+		"jpigp_cor:CashAndCashEquivalentsIFRS":           "1000",
+	}
+	if rep.AccountingStd != "IFRS" || len(rep.Facts) != len(want) {
+		t.Fatalf("report = %+v", rep)
+	}
+	for k, v := range want {
+		if rep.Facts[k] != v {
+			t.Errorf("%s = %q, want %q", k, rep.Facts[k], v)
+		}
+	}
+}
+
+func TestParseReportTakesBusinessResultsHistory(t *testing.T) {
+	csv := header +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "CurrentYearDuration", "5000") +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "Prior1YearDuration", "4000") +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "Prior4YearDuration", "3000") +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "CurrentYearDuration_NonConsolidatedMember", "900") +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "Prior5YearDuration", "1") +
+		row("jpcrp_cor:OrdinaryIncomeLossSummaryOfBusinessResults", "Prior1YearDuration", "-30") +
+		row("jpcrp_cor:TotalAssetsSummaryOfBusinessResults", "Prior2YearInstant", "8000") +
+		row("jpcrp_cor:BasicEarningsLossPerShareSummaryOfBusinessResults", "Prior1YearDuration", "12.5") +
+		row("jpcrp_cor:NumberOfEmployees", "CurrentYearInstant", "100")
+	rep, err := ParseReport(makeZip(t, csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, h := range rep.History {
+		got[h.Element+"|"+h.Context] = h.Value
+	}
+	want := map[string]string{
+		"jpcrp_cor:NetSalesSummaryOfBusinessResults|CurrentYearDuration":          "5000",
+		"jpcrp_cor:NetSalesSummaryOfBusinessResults|Prior1YearDuration":           "4000",
+		"jpcrp_cor:NetSalesSummaryOfBusinessResults|Prior4YearDuration":           "3000",
+		"jpcrp_cor:OrdinaryIncomeLossSummaryOfBusinessResults|Prior1YearDuration": "-30",
+		"jpcrp_cor:TotalAssetsSummaryOfBusinessResults|Prior2YearInstant":         "8000",
+	}
+	if len(got) != len(want) || len(rep.Facts) != 0 {
+		t.Fatalf("history = %v, facts = %v", got, rep.Facts)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+func TestParseReportHistoryFollowsScope(t *testing.T) {
+	csv := header +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "CurrentYearDuration_NonConsolidatedMember", "900") +
+		row("jpcrp_cor:NetSalesSummaryOfBusinessResults", "Prior1YearDuration_NonConsolidatedMember", "800") +
+		row("jppfs_cor:CashAndDeposits", "CurrentYearInstant_NonConsolidatedMember", "300")
+	rep, err := ParseReport(makeZip(t, csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Scope != ScopeNonConsolidated || len(rep.History) != 2 || rep.History[0].Context != "CurrentYearDuration" || rep.History[0].Value != "900" {
+		t.Fatalf("report = %+v", rep)
+	}
+}
